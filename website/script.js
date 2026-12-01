@@ -1098,7 +1098,10 @@ function tickBikeScreen() {
 
     if (code) {
         code.removeAttribute("data-i18n");
-        code.textContent = "----";
+        code.textContent = unlockText(
+    "請查看車上 LCD 的密碼",
+    "Please check the password on the bike LCD"
+);
     }
 
     if (timer) {
