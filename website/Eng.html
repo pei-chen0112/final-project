@@ -281,11 +281,17 @@
                         <h4 data-i18n="unlock_title">解鎖車輛</h4>
                         <p class="muted small" data-i18n="unlock_desc">單次騎乘將扣除帳戶餘額 $5</p>
                         <input type="hidden" id="inputPlateNum">
-                        <div class="bike-screen">
-                            <span class="bike-screen-title" data-i18n="screen_title">模擬車機螢幕（展示用）</span>
-                            <span class="bike-screen-code" id="bikeScreenCode">----</span>
-                            <span class="bike-screen-timer" id="bikeScreenTimer"></span>
-                        </div>
+                       <div class="bike-screen">
+    <span id="bikeScreenCode" style="
+        font-size: 20px;
+        font-weight: bold;
+        color: #b9f6ca;
+        letter-spacing: normal;
+        text-align: center;
+    ">請查看車上 LCD 的密碼</span>
+
+    <span id="bikeScreenTimer" style="display: none;"></span>
+</div>
                         <p class="hint-danger" data-i18n="pwd_warn">*請查看實體腳踏車電子螢幕上的 4 位數密碼</p>
                         <div class="input-group">
                             <input type="text" id="inputEPassword" inputmode="numeric" maxlength="4" autocomplete="off" data-i18n-ph="pwd_ph2" placeholder="輸入電子密碼">
