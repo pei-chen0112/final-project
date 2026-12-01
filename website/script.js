@@ -8,9 +8,12 @@ import {
     sendEmailVerification, sendPasswordResetEmail, reload as reloadUser
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
 import {
-    getFirestore, doc, setDoc, getDoc, getDocs, addDoc, updateDoc, collection, query, where, orderBy, limit,
-    onSnapshot, runTransaction, writeBatch, increment, arrayUnion
+    getFirestore, doc, setDoc, getDoc, getDocs, addDoc, updateDoc,
+    collection, query, where, orderBy, limit,
+    onSnapshot, runTransaction, writeBatch, increment, arrayUnion,
+    serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+
 import { translations } from "./i18n.js";
 import {
     AI_INSPECT_URL, GRADES, compressImage, compressForUpload, runAiInspection, runLocalModel, combineResults
@@ -163,16 +166,6 @@ function authErrMsg(e) {
     }
 }
 
-// 每分鐘更新一次的車機動態密碼：同一台車、同一分鐘，所有人算出的密碼都相同
-function bikeCode(bikeId, slot = Math.floor(Date.now() / 60000)) {
-    let h = 2166136261;
-    for (const ch of `${bikeId}:${slot}`) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
-    return String(1000 + ((h >>> 0) % 9000));
-}
-function verifyBikeCode(bikeId, code) {
-    const slot = Math.floor(Date.now() / 60000);
-    return code === bikeCode(bikeId, slot) || code === bikeCode(bikeId, slot - 1); // 允許剛換密碼的前一組
-}
 
 const userRef = () => doc(db, "users", state.user);
 
@@ -282,6 +275,7 @@ function changeLang(lang) {
     document.documentElement.lang = state.lang === "zh" ? "zh-Hant" : "en";
     $("langSelect").value = state.lang;
     applyI18n();
+    tickBikeScreen();
     renderUserMenu();
     if (authReady) refreshView();
 }
@@ -1043,43 +1037,420 @@ function closeRentPanel() {
     panelPart = null;
 }
 
-function tickBikeScreen() {
-    if (!selectedBike) return;
-    $("bikeScreenCode").textContent = bikeCode(selectedBike);
-    $("bikeScreenTimer").textContent = t("screen_refresh", { s: 60 - (Math.floor(Date.now() / 1000) % 60) });
+// ==========================================
+// 車上 LCD 密碼：網站送出請求，等待車機結果
+// ==========================================
+
+const UNLOCK_WAIT_MS = 25000;
+let unlockInFlight = false;
+let unlockNotice = null;
+
+const unlockText = (zh, en) =>
+    state.lang === "zh" ? zh : en;
+
+const pendingUnlockKey = uid =>
+    `NCU_pending_unlock_v1_${uid}`;
+
+
+// 只記住請求編號，不把密碼存到瀏覽器
+function readPendingUnlock(uid) {
+    const raw = localStorage.getItem(pendingUnlockKey(uid));
+    if (!raw) return null;
+
+    const value = JSON.parse(raw);
+
+    if (
+        !/^[A-Za-z0-9]{20}$/.test(value.requestId) ||
+        typeof value.bikeId !== "string"
+    ) {
+        throw new Error(unlockText(
+            "未完成請求的紀錄異常，請先確認車鎖狀態。",
+            "Invalid pending request. Check the lock first."
+        ));
+    }
+
+    return value;
 }
 
+
+function clearPendingUnlock(uid, requestId) {
+    try {
+        if (readPendingUnlock(uid)?.requestId === requestId) {
+            localStorage.removeItem(pendingUnlockKey(uid));
+        }
+    } catch (error) {
+        console.warn("無法清除已完成的請求紀錄", error);
+    }
+}
+
+
+function setUnlockNotice(bikeId, zh, en) {
+    unlockNotice = { bikeId, zh, en };
+    tickBikeScreen();
+}
+
+
+// 網站不再顯示或計算正確密碼
+function tickBikeScreen() {
+    const code = $("bikeScreenCode");
+    const timer = $("bikeScreenTimer");
+    const input = $("inputEPassword");
+
+    if (code) {
+        code.removeAttribute("data-i18n");
+        code.textContent = "----";
+    }
+
+    if (timer) {
+        timer.removeAttribute("data-i18n");
+        timer.textContent = unlockText(
+            "請查看車上 LCD 的四位數密碼",
+            "Read the four-digit code on the bike LCD"
+        );
+    }
+
+    if (input) {
+        input.maxLength = 4;
+        input.inputMode = "numeric";
+        input.autocomplete = "off";
+        input.removeAttribute("data-i18n-ph");
+        input.placeholder = unlockText(
+            "輸入車上 LCD 的 4 位數密碼",
+            "Enter the 4-digit code on the bike LCD"
+        );
+    }
+
+    // 自動建立狀態文字，不必另外修改 HTML
+    let status = $("lcdUnlockStatus");
+
+    if (!status && $("rentBtn")) {
+        status = document.createElement("p");
+        status.id = "lcdUnlockStatus";
+        status.className = "small";
+        status.setAttribute("role", "status");
+        status.setAttribute("aria-live", "polite");
+
+        $("rentBtn").insertAdjacentElement("beforebegin", status);
+    }
+
+    if (status) {
+        status.textContent =
+            unlockNotice?.bikeId === selectedBike
+                ? unlockText(unlockNotice.zh, unlockNotice.en)
+                : unlockText(
+                    "送出後將等待車機驗證與解鎖結果。",
+                    "Submit and wait for verification from the bike."
+                );
+    }
+}
+
+
+// 車機失敗原因對應的提示文字
+function unlockFailureText(reason) {
+    const messages = {
+        invalid_code: [
+            "密碼錯誤或已更新，請重新查看 LCD。",
+            "Incorrect or changed code. Check the LCD."
+        ],
+        expired: [
+            "請求已過期，請重新查看 LCD 再送出。",
+            "Request expired. Check the LCD and try again."
+        ],
+        insufficient_balance: [
+            "餘額不足，尚未解鎖。",
+            "Insufficient balance. The bike has not been unlocked."
+        ],
+        bike_unavailable: [
+            "車輛目前無法租借。",
+            "This bike is unavailable."
+        ],
+        active_ride: [
+            "你已有一筆進行中的租借。",
+            "You already have an active ride."
+        ],
+        device_offline: [
+            "車機離線，尚未解鎖。",
+            "The bike is offline."
+        ],
+        locked_out: [
+            "嘗試次數過多，請稍後再試。",
+            "Too many attempts. Please try later."
+        ],
+        lock_failed: [
+            "車鎖未確認開啟，請檢查鎖舌。",
+            "Unlock was not confirmed. Check the latch."
+        ]
+    };
+
+    const pair = messages[reason] || [
+        "解鎖未完成，請確認車鎖狀態。",
+        "Unlock did not complete. Check the lock."
+    ];
+
+    return unlockText(...pair);
+}
+
+
+// 防止網路中斷時，按鈕永遠停在等待狀態
+function withUnlockDeadline(promise) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(new Error(unlockText(
+                "尚未確認解鎖結果。再次點擊會查詢同一筆請求，勿直接騎走。",
+                "Unlock is not confirmed. Click again to check the same request."
+            )));
+        }, UNLOCK_WAIT_MS);
+
+        promise
+            .then(resolve, reject)
+            .finally(() => clearTimeout(timer));
+    });
+}
+
+
+// 訂閱這一次請求的結果
+function watchUnlockResult(ref, expected) {
+    return new Promise((resolve, reject) => {
+        let unsubscribe = () => {};
+
+        const finish = (error, result) => {
+            clearTimeout(timer);
+            unsubscribe();
+
+            if (error) reject(error);
+            else resolve(result);
+        };
+
+        const timer = setTimeout(() => {
+            finish(new Error(unlockText(
+                "車機尚未回報最終結果。再次點擊會查詢原請求，不會另送開鎖指令。",
+                "No final bike response yet. Click again to check the original request."
+            )));
+        }, UNLOCK_WAIT_MS);
+
+        unsubscribe = onSnapshot(
+            ref,
+            { includeMetadataChanges: true },
+            snapshot => {
+                // 本機暫存不代表車機已經完成
+                if (
+                    snapshot.metadata.hasPendingWrites ||
+                    snapshot.metadata.fromCache ||
+                    !snapshot.exists()
+                ) {
+                    return;
+                }
+
+                const data = snapshot.data();
+
+                if (
+                    auth.currentUser?.uid !== expected.uid ||
+                    state.user !== expected.studentId
+                ) {
+                    return finish(new Error(unlockText(
+                        "帳號已切換，請用原帳號查詢這筆請求。",
+                        "Account changed. Check with the original account."
+                    )));
+                }
+
+                if (
+                    data.uid !== expected.uid ||
+                    data.bikeId !== expected.bikeId ||
+                    data.requestId !== ref.id
+                ) {
+                    return finish(new Error(unlockText(
+                        "車機回覆與請求不符。",
+                        "The response does not match this request."
+                    )));
+                }
+
+                if (data.status === "failed") {
+                    clearPendingUnlock(expected.uid, ref.id);
+
+                    return finish(
+                        new Error(unlockFailureText(data.reason))
+                    );
+                }
+
+                if (data.status === "unlocked") {
+                    if (
+                        data.lockConfirmed !== true ||
+                        data.rentalCommitted !== true
+                    ) {
+                        return finish(new Error(unlockText(
+                            "回覆缺少開鎖或租借確認，尚不能判定成功。",
+                            "Lock or rental confirmation is missing."
+                        )));
+                    }
+
+                    clearPendingUnlock(expected.uid, ref.id);
+                    return finish(null, data);
+                }
+
+                if (data.status === "command_sent") {
+                    setUnlockNotice(
+                        expected.bikeId,
+                        "驗證成功，已執行解鎖動作；等待鎖舌到位確認。",
+                        "Code accepted. Waiting for latch confirmation."
+                    );
+                } else if (data.status === "processing") {
+                    setUnlockNotice(
+                        expected.bikeId,
+                        "車機正在驗證與解鎖…",
+                        "The bike is verifying and unlocking…"
+                    );
+                }
+            },
+            error => finish(error)
+        );
+    });
+}
+
+
+// 取代原本的租借函式
 async function confirmRent() {
+    if (unlockInFlight || !selectedBike) return;
+
+    const fbUser = auth.currentUser;
+
+    if (!fbUser?.emailVerified || !state.user) {
+        toast(unlockText(
+            "請先登入並完成信箱驗證。",
+            "Sign in with a verified email first."
+        ), "warn");
+        return;
+    }
+
+    const uid = fbUser.uid;
+    const studentId = state.user;
     const bikeId = selectedBike;
     const pin = $("inputEPassword").value.trim();
-    if (!bikeId) return;
-    if (!/^\d{4}$/.test(pin)) return toast(t("err_pin_format"), "warn");
-    // 1. 驗證實體車機的電子密碼
-    if (!verifyBikeCode(bikeId, pin)) return toast(t("err_pwd"), "error");
 
-    await withBusy($("rentBtn"), async () => {
-        try {
-            // 2. 以交易同時確認餘額、車輛狀態，並扣款 + 鎖定車輛（避免兩人同時借到同一台）
-            const newBalance = await runTransaction(db, async (tx) => {
-                const uRef = userRef(), bRef = doc(db, "bikes", bikeId);
-                const uSnap = await tx.get(uRef);
-                const bSnap = await tx.get(bRef);
-                const u = uSnap.data() || {};
-                const b = bSnap.data();
-                if (!b || b.status !== "active") throw new AppError("err_bike_unavailable");
-                if (u.activeRide) throw new AppError("err_renting");
-                const balance = u.balance || 0;
-                if (balance < RIDE_FEE) throw new AppError("err_bal");
-                tx.set(uRef, { balance: balance - RIDE_FEE, activeRide: { bikeId, startAt: Date.now(), startLat: b.lat, startLng: b.lng } }, { merge: true });
-                tx.update(bRef, { status: "rented", rentedBy: state.user, updatedAt: Date.now() });
-                return balance - RIDE_FEE;
+    unlockInFlight = true;
+
+    try {
+        await withBusy($("rentBtn"), async () => {
+            let pending = readPendingUnlock(uid);
+
+            if (pending && pending.bikeId !== bikeId) {
+                throw new Error(unlockText(
+                    `請先回到 ${pending.bikeId} 查詢上一筆解鎖結果。`,
+                    `Check the pending request for ${pending.bikeId} first.`
+                ));
+            }
+
+            if (!pending && !/^\d{4}$/.test(pin)) {
+                throw new AppError("err_pin_format");
+            }
+
+            if (!pending && state.userDoc?.activeRide) {
+                throw new AppError("err_renting");
+            }
+
+            let ref;
+
+            if (!pending) {
+                ref = doc(collection(db, "unlockRequests"));
+
+                pending = {
+                    requestId: ref.id,
+                    bikeId
+                };
+
+                localStorage.setItem(
+                    pendingUnlockKey(uid),
+                    JSON.stringify(pending)
+                );
+
+                setUnlockNotice(
+                    bikeId,
+                    "正在送出驗證請求…",
+                    "Submitting the verification request…"
+                );
+
+                const write = setDoc(ref, {
+                    requestId: ref.id,
+                    uid,
+                    studentId,
+                    bikeId,
+                    code: pin,
+                    status: "pending",
+                    createdAt: serverTimestamp(),
+                    protocolVersion: 1
+                });
+
+                // 明確被拒絕的寫入才清除紀錄；
+                // 網路逾時則保留，避免重複開鎖。
+                write.catch(error => {
+                    if ([
+                        "permission-denied",
+                        "invalid-argument",
+                        "unauthenticated"
+                    ].includes(error.code)) {
+                        clearPendingUnlock(uid, ref.id);
+                    }
+                });
+
+                await withUnlockDeadline(write);
+                $("inputEPassword").value = "";
+
+            } else {
+                ref = doc(
+                    db,
+                    "unlockRequests",
+                    pending.requestId
+                );
+
+                setUnlockNotice(
+                    bikeId,
+                    "正在查詢上一次解鎖結果…",
+                    "Checking the previous unlock request…"
+                );
+            }
+
+            await watchUnlockResult(ref, {
+                uid,
+                studentId,
+                bikeId
             });
-            closeRentPanel();
-            toast(t("alt_rent_ok", { bal: newBalance }), "success", 5000);
-        } catch (e) {
-            toast(errMsg(e), "error");
+
+            setUnlockNotice(
+                bikeId,
+                "解鎖成功，可以開始騎乘。",
+                "Unlocked. You can start riding."
+            );
+
+            if (selectedBike === bikeId) {
+                closeRentPanel();
+            }
+
+            // 扣款與建立 activeRide 改由可信後端處理。
+            // 網站收到結果後，不再重複扣款。
+            toast(unlockText(
+                "解鎖成功，可以開始騎乘。",
+                "Unlocked. You can start riding."
+            ), "success", 5000);
+        });
+
+    } catch (error) {
+        const message =
+            error.code === "permission-denied"
+                ? unlockText(
+                    "解鎖請求權限尚未設定，請先完成 Firebase 規則設定。",
+                    "Update Firebase rules to allow unlock requests."
+                )
+                : error instanceof AppError
+                    ? t(error.key)
+                    : error.message || errMsg(error);
+
+        if (auth.currentUser?.uid === uid) {
+            setUnlockNotice(bikeId, message, message);
+            toast(message, "warn", 7000);
         }
-    });
+
+    } finally {
+        unlockInFlight = false;
+    }
 }
 
 // 還車位置：在校園內用 GPS；不在校園或無法定位時，用地圖目前顯示的位置
