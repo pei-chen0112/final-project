@@ -120,7 +120,7 @@ export const translations = {
         gps_monitor: "GPS 追蹤監控運行中",
         ride_carbon_live: "已減碳 {g} 克",
         ride_pill: "騎乘中 {id} · {time}",
-        return_btn: "⏹️ 結束騎乘並 GPS 還車",
+        return_btn: "⏹️ 停車上鎖並還車",
         return_working: "定位並還車中…",
         ret_title: "✅ 還車成功",
         ret_duration: "騎乘時間",
@@ -312,7 +312,7 @@ export const translations = {
               <li><strong>找車</strong>：開啟「地圖尋車」，綠色圖示就是可租借的車輛，點擊即可租借。</li>
               <li><strong>解鎖</strong>：輸入車機螢幕上每分鐘更新一次的 4 位數密碼，系統扣款 $5 後解鎖。</li>
               <li><strong>騎乘</strong>：畫面下方會顯示騎乘時間與即時減碳量，重新整理也不會中斷。</li>
-              <li><strong>還車</strong>：停在校園內安全、不妨礙通行的地方，按下「結束騎乘」，系統以 GPS 登記車輛位置。</li>
+              <li><strong>還車</strong>：停在校園內安全、不妨礙通行的地方，先確認車輪完全停止，再按「停車上鎖並還車」，等待車鎖到位與租借紀錄確認。</li>
               <li><strong>報修</strong>：遇到故障請到「車輛報修」通報，車輛會立即下架，等技師修好再上架。</li>
             </ol>`,
         faq: [
@@ -467,7 +467,7 @@ export const translations = {
         gps_monitor: "GPS Tracking Active",
         ride_carbon_live: "{g} g CO₂ saved",
         ride_pill: "Riding {id} · {time}",
-        return_btn: "⏹️ End Ride & GPS Return",
+        return_btn: "⏹️ Park, Lock & Return",
         return_working: "Locating & returning…",
         ret_title: "✅ Ride complete",
         ret_duration: "Duration",
@@ -659,7 +659,7 @@ export const translations = {
               <li><strong>Find a bike</strong>: open "Find a Bike" — green pins are available bikes. Tap one to rent it.</li>
               <li><strong>Unlock</strong>: enter the 4-digit code shown on the bike's screen (refreshes every minute). $5 is charged and the bike unlocks.</li>
               <li><strong>Ride</strong>: your ride time and live CO₂ savings appear at the bottom. Refreshing the page won't stop the ride.</li>
-              <li><strong>Return</strong>: park safely on campus and tap "End Ride". GPS records where the bike is.</li>
+              <li><strong>Return</strong>: park safely on campus and stop the wheel and tap "Park, Lock & Return". Wait for lock and rental confirmation.</li>
               <li><strong>Report</strong>: report broken bikes in "Report Repair". They go offline until a technician fixes them.</li>
             </ol>`,
         faq: [

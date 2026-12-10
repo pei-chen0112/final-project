@@ -14,6 +14,8 @@ import {
     serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
+import { deviceView, waitForResult, COMMAND_WAIT_MS, COMMAND_TTL_MS } from "./hardware.js?v=hardware-20261211";
+
 import { translations } from "./i18n.js";
 import {
     AI_INSPECT_URL, GRADES, compressImage, compressForUpload, runAiInspection, runLocalModel, combineResults
@@ -755,7 +757,7 @@ function startBikeSub() {
         renderHomeStats();
         if (state.route === "repair") renderRepairSelect();
         if (state.route === "admin") renderAdminDashboard();
-        if (selectedBike && state.bikes[selectedBike]?.status !== "active") {
+        if (selectedBike && state.bikes[selectedBike]?.status !== "active" && !unlockInFlight) {
             closeRentPanel();
             toast(t("err_bike_unavailable"), "warn");
         }
@@ -983,6 +985,7 @@ function openRentPanel(id) {
     $("rentVerifyPanel").scrollTop = 0;
     document.body.classList.add("bike-panel-open");
     renderBikePanel(id, bikePhotoCache[id]);
+    syncDeviceSubscriptions();
     tickBikeScreen();
     if (!(id in bikePhotoCache)) {
         $("bikePhotoFrame").innerHTML = `<span class="muted small">${t("bike_loading_photos")}</span>`;
@@ -1035,496 +1038,229 @@ function closeRentPanel() {
     document.body.classList.remove("bike-panel-open");
     selectedBike = null;
     panelPart = null;
+    syncDeviceSubscriptions();
 }
 
 // ==========================================
-// 車上 LCD 密碼：網站送出請求，等待車機結果
+// LCD / lock / headlight: website requests, trusted service confirms.
+// See docs/HARDWARE_HANDOFF.md for the exact Firestore contract.
 // ==========================================
-
-const UNLOCK_WAIT_MS = 25000;
 let unlockInFlight = false;
-let unlockNotice = null;
+let hardwareNotice = null;
+const deviceSubscriptions = new Map();
+const deviceStates = new Map();
+const unlockText = (zh, en) => state.lang === 'zh' ? zh : en;
+const pendingKey = (kind, uid) => `NCU_pending_${kind}_v1_${uid}`;
 
-const unlockText = (zh, en) =>
-    state.lang === "zh" ? zh : en;
-
-const pendingUnlockKey = uid =>
-    `NCU_pending_unlock_v1_${uid}`;
-
-
-// 只記住請求編號，不把密碼存到瀏覽器
-function readPendingUnlock(uid) {
-    const raw = localStorage.getItem(pendingUnlockKey(uid));
+function pendingRequest(kind, uid) {
+    const raw = localStorage.getItem(pendingKey(kind, uid));
     if (!raw) return null;
-
-    const value = JSON.parse(raw);
-
-    if (
-        !/^[A-Za-z0-9]{20}$/.test(value.requestId) ||
-        typeof value.bikeId !== "string"
-    ) {
-        throw new Error(unlockText(
-            "未完成請求的紀錄異常，請先確認車鎖狀態。",
-            "Invalid pending request. Check the lock first."
-        ));
-    }
-
-    return value;
+    let data;
+    try { data = JSON.parse(raw); } catch { throw new Error('invalid_pending'); }
+    if (!data || !/^[A-Za-z0-9]{20}$/.test(data.requestId) || typeof data.bikeId !== 'string' ||
+        (kind === 'return' && typeof data.rideId !== 'string')) throw new Error('invalid_pending');
+    return { ...data, kind };
 }
-
-
-function clearPendingUnlock(uid, requestId) {
-    try {
-        if (readPendingUnlock(uid)?.requestId === requestId) {
-            localStorage.removeItem(pendingUnlockKey(uid));
-        }
-    } catch (error) {
-        console.warn("無法清除已完成的請求紀錄", error);
-    }
+function clearPending(kind, uid, id) {
+    if (pendingRequest(kind, uid)?.requestId === id) localStorage.removeItem(pendingKey(kind, uid));
 }
-
-
-function setUnlockNotice(bikeId, zh, en) {
-    unlockNotice = { bikeId, zh, en };
+function hardwareMessage(reason) {
+    const messages = {
+        invalid_code: ['密碼錯誤或已更新，請重新查看 LCD。', 'Incorrect or changed code. Check the LCD.'],
+        expired: ['請求已過期，請重新送出。', 'Request expired. Please submit again.'],
+        insufficient_balance: ['餘額不足，尚未解鎖。', 'Insufficient balance.'],
+        bike_unavailable: ['車輛目前無法租借。', 'Bike unavailable.'],
+        active_ride: ['已有進行中的租借。', 'You already have an active ride.'],
+        device_offline: ['尚無最新車機回報，請確認樹莓派與網路。', 'No recent bike response. Check the Pi and network.'],
+        locked_out: ['嘗試過多，請稍後再試。', 'Too many attempts. Try later.'],
+        lock_failed: ['車鎖未到位，請檢查鎖舌與微動開關。', 'Latch position not confirmed. Check the lock and switches.'],
+        sensor_conflict: ['兩顆微動開關同時觸發，請檢查機構。', 'Both switches are active. Check the mechanism.'],
+        ride_mismatch: ['租借編號不符，請查詢目前租借。', 'Ride does not match. Check the current rental.'],
+        response_mismatch: ['回覆與這筆請求不符，尚不能確認結果。', 'Response does not match this request.'],
+        missing_confirmation: ['回覆缺少車鎖或租借確認，尚不能判定成功。', 'Lock or rental confirmation is missing.'],
+        result_unknown: ['尚未確認結果。請按「查詢未完成請求」，不會再次操作車鎖。', 'Result unknown. Use Check pending request; it does not send another lock command.'],
+        account_changed: ['帳號已切換，請以原帳號查詢。', 'Account changed. Use the original account.'],
+        invalid_pending: ['未完成請求紀錄異常，請讓組員確認車鎖與後端紀錄。', 'Invalid pending record. Ask the operator to check the lock and server.'],
+        'permission-denied': ['資料權限尚未設定，請組員確認 Firebase 規則。', 'Ask your teammate to check Firebase rules.']
+    };
+    return unlockText(...(messages[reason] || ['操作未完成，請查詢車鎖與請求狀態。', 'Operation not completed. Check the lock and request.']));
+}
+function setHardwareNotice(bikeId, zh, en = zh) {
+    hardwareNotice = { bikeId, zh, en };
     tickBikeScreen();
 }
 
-
-// 網站不再顯示或計算正確密碼
-function tickBikeScreen() {
-    const code = $("bikeScreenCode");
-    const timer = $("bikeScreenTimer");
-    const input = $("inputEPassword");
-
-    if (code) {
-        code.removeAttribute("data-i18n");
-        code.textContent = unlockText(
-    "請查看車上 LCD 的密碼",
-    "Please check the password on the bike LCD"
-);
+function syncDeviceSubscriptions() {
+    const ids = new Set([selectedBike, state.user && state.userDoc?.activeRide?.bikeId].filter(Boolean));
+    for (const [id, unsubscribe] of deviceSubscriptions) {
+        if (!ids.has(id)) { unsubscribe(); deviceSubscriptions.delete(id); deviceStates.delete(id); }
     }
-
-    if (timer) {
-        timer.removeAttribute("data-i18n");
-        timer.textContent = unlockText(
-            "請查看車上 LCD 的四位數密碼",
-            "Read the four-digit code on the bike LCD"
-        );
-    }
-
-    if (input) {
-        input.maxLength = 4;
-        input.inputMode = "numeric";
-        input.autocomplete = "off";
-        input.removeAttribute("data-i18n-ph");
-        input.placeholder = unlockText(
-            "輸入車上 LCD 的 4 位數密碼",
-            "Enter the 4-digit code on the bike LCD"
-        );
-    }
-
-    // 自動建立狀態文字，不必另外修改 HTML
-    let status = $("lcdUnlockStatus");
-
-    if (!status && $("rentBtn")) {
-        status = document.createElement("p");
-        status.id = "lcdUnlockStatus";
-        status.className = "small";
-        status.setAttribute("role", "status");
-        status.setAttribute("aria-live", "polite");
-
-        $("rentBtn").insertAdjacentElement("beforebegin", status);
-    }
-
-    if (status) {
-        status.textContent =
-            unlockNotice?.bikeId === selectedBike
-                ? unlockText(unlockNotice.zh, unlockNotice.en)
-                : unlockText(
-                    "送出後將等待車機驗證與解鎖結果。",
-                    "Submit and wait for verification from the bike."
-                );
+    for (const id of ids) {
+        if (deviceSubscriptions.has(id)) continue;
+        deviceSubscriptions.set(id, onSnapshot(doc(db, 'deviceStates', id), { includeMetadataChanges: true }, snap => {
+            deviceStates.set(id, { data: snap.exists() ? snap.data() : null,
+                cached: snap.metadata.fromCache || snap.metadata.hasPendingWrites });
+            renderHardwareStatus();
+        }, error => {
+            deviceStates.set(id, { data: null, error: error.code });
+            renderHardwareStatus();
+        }));
     }
 }
-
-
-// 車機失敗原因對應的提示文字
-function unlockFailureText(reason) {
-    const messages = {
-        invalid_code: [
-            "密碼錯誤或已更新，請重新查看 LCD。",
-            "Incorrect or changed code. Check the LCD."
-        ],
-        expired: [
-            "請求已過期，請重新查看 LCD 再送出。",
-            "Request expired. Check the LCD and try again."
-        ],
-        insufficient_balance: [
-            "餘額不足，尚未解鎖。",
-            "Insufficient balance. The bike has not been unlocked."
-        ],
-        bike_unavailable: [
-            "車輛目前無法租借。",
-            "This bike is unavailable."
-        ],
-        active_ride: [
-            "你已有一筆進行中的租借。",
-            "You already have an active ride."
-        ],
-        device_offline: [
-            "車機離線，尚未解鎖。",
-            "The bike is offline."
-        ],
-        locked_out: [
-            "嘗試次數過多，請稍後再試。",
-            "Too many attempts. Please try later."
-        ],
-        lock_failed: [
-            "車鎖未確認開啟，請檢查鎖舌。",
-            "Unlock was not confirmed. Check the latch."
-        ]
+function renderHardwareStatus() {
+    const names = {
+        locked: ['已上鎖', 'Locked'], unlocked: ['已解鎖', 'Unlocked'],
+        locking: ['正在上鎖', 'Locking'], unlocking: ['正在解鎖', 'Unlocking'],
+        fault: ['開關衝突', 'Switch conflict'], unknown: ['位置未確認', 'Position unknown']
     };
-
-    const pair = messages[reason] || [
-        "解鎖未完成，請確認車鎖狀態。",
-        "Unlock did not complete. Check the lock."
-    ];
-
-    return unlockText(...pair);
-}
-
-
-// 防止網路中斷時，按鈕永遠停在等待狀態
-function withUnlockDeadline(promise) {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            reject(new Error(unlockText(
-                "尚未確認解鎖結果。再次點擊會查詢同一筆請求，勿直接騎走。",
-                "Unlock is not confirmed. Click again to check the same request."
-            )));
-        }, UNLOCK_WAIT_MS);
-
-        promise
-            .then(resolve, reject)
-            .finally(() => clearTimeout(timer));
-    });
-}
-
-
-// 訂閱這一次請求的結果
-function watchUnlockResult(ref, expected) {
-    return new Promise((resolve, reject) => {
-        let unsubscribe = () => {};
-
-        const finish = (error, result) => {
-            clearTimeout(timer);
-            unsubscribe();
-
-            if (error) reject(error);
-            else resolve(result);
-        };
-
-        const timer = setTimeout(() => {
-            finish(new Error(unlockText(
-                "車機尚未回報最終結果。再次點擊會查詢原請求，不會另送開鎖指令。",
-                "No final bike response yet. Click again to check the original request."
-            )));
-        }, UNLOCK_WAIT_MS);
-
-        unsubscribe = onSnapshot(
-            ref,
-            { includeMetadataChanges: true },
-            snapshot => {
-                // 本機暫存不代表車機已經完成
-                if (
-                    snapshot.metadata.hasPendingWrites ||
-                    snapshot.metadata.fromCache ||
-                    !snapshot.exists()
-                ) {
-                    return;
-                }
-
-                const data = snapshot.data();
-
-                if (
-                    auth.currentUser?.uid !== expected.uid ||
-                    state.user !== expected.studentId
-                ) {
-                    return finish(new Error(unlockText(
-                        "帳號已切換，請用原帳號查詢這筆請求。",
-                        "Account changed. Check with the original account."
-                    )));
-                }
-
-                if (
-                    data.uid !== expected.uid ||
-                    data.bikeId !== expected.bikeId ||
-                    data.requestId !== ref.id
-                ) {
-                    return finish(new Error(unlockText(
-                        "車機回覆與請求不符。",
-                        "The response does not match this request."
-                    )));
-                }
-
-                if (data.status === "failed") {
-                    clearPendingUnlock(expected.uid, ref.id);
-
-                    return finish(
-                        new Error(unlockFailureText(data.reason))
-                    );
-                }
-
-                if (data.status === "unlocked") {
-                    if (
-                        data.lockConfirmed !== true ||
-                        data.rentalCommitted !== true
-                    ) {
-                        return finish(new Error(unlockText(
-                            "回覆缺少開鎖或租借確認，尚不能判定成功。",
-                            "Lock or rental confirmation is missing."
-                        )));
-                    }
-
-                    clearPendingUnlock(expected.uid, ref.id);
-                    return finish(null, data);
-                }
-
-                if (data.status === "command_sent") {
-                    setUnlockNotice(
-                        expected.bikeId,
-                        "驗證成功，已執行解鎖動作；等待鎖舌到位確認。",
-                        "Code accepted. Waiting for latch confirmation."
-                    );
-                } else if (data.status === "processing") {
-                    setUnlockNotice(
-                        expected.bikeId,
-                        "車機正在驗證與解鎖…",
-                        "The bike is verifying and unlocking…"
-                    );
-                }
-            },
-            error => finish(error)
-        );
-    });
-}
-
-
-// 取代原本的租借函式
-async function confirmRent() {
-    if (unlockInFlight || !selectedBike) return;
-
-    const fbUser = auth.currentUser;
-
-    if (!fbUser?.emailVerified || !state.user) {
-        toast(unlockText(
-            "請先登入並完成信箱驗證。",
-            "Sign in with a verified email first."
-        ), "warn");
-        return;
+    const pressed = value => typeof value !== 'boolean' ? '—' : value ? unlockText('壓下', 'Pressed') : unlockText('放開', 'Released');
+    for (const [elementId, id] of [['bikeHardwareStatus', selectedBike], ['rideHardwareStatus', state.user && state.userDoc?.activeRide?.bikeId]]) {
+        const node = $(elementId);
+        if (!node) continue;
+        node.hidden = !id;
+        if (!id) continue;
+        const record = deviceStates.get(id) || {};
+        const view = deviceView(record.data, { cached: record.cached });
+        const online = record.error ? hardwareMessage(record.error) : view.online ? unlockText('車機在線', 'Bike online') : unlockText('離線／尚無最新回報', 'Offline / no recent report');
+        const detail = view.lastSeen ? `${unlockText('最後回報', 'Last report')}：${new Date(view.lastSeen).toLocaleTimeString(state.lang === 'zh' ? 'zh-TW' : 'en-US')}` : unlockText('等待樹莓派回報', 'Waiting for the Pi');
+        node.innerHTML = `<strong>${esc(online)}</strong><dl>
+            <dt>${unlockText('車鎖', 'Lock')}</dt><dd>${view.online ? esc(unlockText(...names[view.lock])) : '—'}</dd>
+            <dt>${unlockText('上鎖／解鎖開關', 'Lock / unlock switch')}</dt><dd>${view.online ? `${pressed(view.locked)} / ${pressed(view.unlocked)}` : '—'}</dd>
+            <dt>${unlockText('光線', 'Light level')}</dt><dd>${view.online && view.dark !== null ? unlockText(view.dark ? '暗' : '亮', view.dark ? 'Dark' : 'Bright') : '—'}</dd>
+            <dt>${unlockText('車燈控制', 'Lamp command')}</dt><dd>${view.online && view.light !== null ? unlockText(view.light ? '開' : '關', view.light ? 'On' : 'Off') : '—'}</dd>
+            <dt>${unlockText('車燈模式', 'Lamp mode')}</dt><dd>${view.online && view.mode !== 'unknown' ? unlockText(view.mode === 'auto' ? '自動' : '手動', view.mode === 'auto' ? 'Auto' : 'Manual') : '—'}</dd>
+            </dl><small>${esc(detail)}</small>`;
     }
-
-    const uid = fbUser.uid;
-    const studentId = state.user;
-    const bikeId = selectedBike;
-    const pin = $("inputEPassword").value.trim();
-
+}
+function tickBikeScreen() {
+    const code = $('bikeScreenCode');
+    if (code) code.textContent = unlockText('請查看車上 LCD 的密碼', 'Please check the password on the bike LCD');
+    const input = $('inputEPassword');
+    if (input) {
+        input.removeAttribute('data-i18n-ph');
+        input.placeholder = unlockText('輸入車上 LCD 的 4 位數密碼', 'Enter the 4-digit code on the bike LCD');
+    }
+    for (const [id, bikeId] of [['lcdUnlockStatus', selectedBike], ['returnStatus', state.userDoc?.activeRide?.bikeId]]) {
+        const node = $(id);
+        if (node) node.textContent = hardwareNotice?.bikeId === bikeId ? unlockText(hardwareNotice.zh, hardwareNotice.en) : unlockText('送出後等待車鎖確認，才會完成租借或還車。', 'Wait for lock confirmation to complete the rental or return.');
+    }
+    const panel = $('hardwarePending');
+    if (panel) {
+        let pending = null, error = null;
+        try {
+            const uid = auth.currentUser?.uid;
+            if (state.user && uid) pending = pendingRequest('unlock', uid) || pendingRequest('return', uid);
+        } catch (e) { error = e; }
+        panel.hidden = !pending && !error;
+        $('hardwarePendingText').textContent = error ? hardwareMessage(error.message) : pending
+            ? unlockText(`${pending.bikeId} 有未確認的${pending.kind === 'unlock' ? '解鎖' : '還車'}請求。`, `${pending.bikeId} has a pending ${pending.kind} request.`) : '';
+        $('checkHardwareBtn').textContent = unlockText('查詢未完成請求', 'Check pending request');
+        $('checkHardwareBtn').disabled = unlockInFlight || !!error;
+    }
+    renderHardwareStatus();
+}
+function writeWithDeadline(promise) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('result_unknown')), COMMAND_WAIT_MS);
+        promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+    });
+}
+async function runHardwareRequest(kind, bikeId, { pin, rideId, recovery = false } = {}) {
+    if (unlockInFlight) return;
+    const user = auth.currentUser;
+    if (!user?.emailVerified || !state.user) return toast(unlockText('請先登入並驗證信箱。', 'Sign in with a verified email.'), 'warn');
+    const uid = user.uid, studentId = state.user;
     unlockInFlight = true;
-
+    for (const id of ['rentBtn', 'returnBtn', 'checkHardwareBtn']) $(id).disabled = true;
     try {
-        await withBusy($("rentBtn"), async () => {
-            let pending = readPendingUnlock(uid);
-
-            if (pending && pending.bikeId !== bikeId) {
-                throw new Error(unlockText(
-                    `請先回到 ${pending.bikeId} 查詢上一筆解鎖結果。`,
-                    `Check the pending request for ${pending.bikeId} first.`
-                ));
-            }
-
-            if (!pending && !/^\d{4}$/.test(pin)) {
-                throw new AppError("err_pin_format");
-            }
-
-            if (!pending && state.userDoc?.activeRide) {
-                throw new AppError("err_renting");
-            }
-
-            let ref;
-
-            if (!pending) {
-                ref = doc(collection(db, "unlockRequests"));
-
-                pending = {
-                    requestId: ref.id,
-                    bikeId
-                };
-
-                localStorage.setItem(
-                    pendingUnlockKey(uid),
-                    JSON.stringify(pending)
-                );
-
-                setUnlockNotice(
-                    bikeId,
-                    "正在送出驗證請求…",
-                    "Submitting the verification request…"
-                );
-
-                const write = setDoc(ref, {
-                    requestId: ref.id,
-                    uid,
-                    studentId,
-                    bikeId,
-                    code: pin,
-                    status: "pending",
-                    createdAt: serverTimestamp(),
-                    protocolVersion: 1
-                });
-
-                // 明確被拒絕的寫入才清除紀錄；
-                // 網路逾時則保留，避免重複開鎖。
-                write.catch(error => {
-                    if ([
-                        "permission-denied",
-                        "invalid-argument",
-                        "unauthenticated"
-                    ].includes(error.code)) {
-                        clearPendingUnlock(uid, ref.id);
-                    }
-                });
-
-                await withUnlockDeadline(write);
-                $("inputEPassword").value = "";
-
-            } else {
-                ref = doc(
-                    db,
-                    "unlockRequests",
-                    pending.requestId
-                );
-
-                setUnlockNotice(
-                    bikeId,
-                    "正在查詢上一次解鎖結果…",
-                    "Checking the previous unlock request…"
-                );
-            }
-
-            await watchUnlockResult(ref, {
-                uid,
-                studentId,
-                bikeId
+        let pending = pendingRequest(kind, uid);
+        const other = pendingRequest(kind === 'unlock' ? 'return' : 'unlock', uid);
+        if (other || (pending && pending.bikeId !== bikeId)) throw new Error('result_unknown');
+        const collectionName = kind === 'unlock' ? 'unlockRequests' : 'returnRequests';
+        let ref;
+        if (!pending) {
+            if (recovery) return;
+            if (kind === 'unlock' && !/^\d{4}$/.test(pin || '')) throw new AppError('err_pin_format');
+            if (kind === 'unlock' && state.userDoc?.activeRide) throw new AppError('err_renting');
+            if (kind === 'return' && (!rideId || state.userDoc?.activeRide?.rideId !== rideId)) throw new Error('ride_mismatch');
+            const record = deviceStates.get(bikeId) || {};
+            const view = deviceView(record.data, { cached: record.cached });
+            if (!view.online || navigator.onLine === false) throw new Error('device_offline');
+            if (view.lock === 'fault') throw new Error('sensor_conflict');
+            ref = doc(collection(db, collectionName));
+            pending = { requestId: ref.id, bikeId, ...(kind === 'return' ? { rideId } : {}) };
+            // Persist before sending. Do not store the PIN. Backend also enforces cross-tab/device idempotence.
+            localStorage.setItem(pendingKey(kind, uid), JSON.stringify(pending));
+            setHardwareNotice(bikeId, '正在送出請求…', 'Submitting request…');
+            const write = setDoc(ref, {
+                ...pending, uid, studentId, status: 'pending', protocolVersion: 2,
+                createdAt: serverTimestamp(), expiresAtMillis: Date.now() + COMMAND_TTL_MS,
+                ...(kind === 'unlock' ? { code: pin } : {})
             });
-
-            setUnlockNotice(
-                bikeId,
-                "解鎖成功，可以開始騎乘。",
-                "Unlocked. You can start riding."
-            );
-
-            if (selectedBike === bikeId) {
-                closeRentPanel();
-            }
-
-            // 扣款與建立 activeRide 改由可信後端處理。
-            // 網站收到結果後，不再重複扣款。
-            toast(unlockText(
-                "解鎖成功，可以開始騎乘。",
-                "Unlocked. You can start riding."
-            ), "success", 5000);
-        });
-
-    } catch (error) {
-        const message =
-            error.code === "permission-denied"
-                ? unlockText(
-                    "解鎖請求權限尚未設定，請先完成 Firebase 規則設定。",
-                    "Update Firebase rules to allow unlock requests."
-                )
-                : error instanceof AppError
-                    ? t(error.key)
-                    : error.message || errMsg(error);
-
-        if (auth.currentUser?.uid === uid) {
-            setUnlockNotice(bikeId, message, message);
-            toast(message, "warn", 7000);
+            write.catch(error => {
+                if (['permission-denied', 'invalid-argument', 'unauthenticated'].includes(error.code)) {
+                    try { clearPending(kind, uid, ref.id); } catch { /* Keep uncertain records for recovery. */ }
+                }
+            });
+            if (kind === 'unlock') $('inputEPassword').value = '';
+            await writeWithDeadline(write);
+        } else {
+            ref = doc(db, collectionName, pending.requestId);
+            setHardwareNotice(bikeId, '正在查詢原請求，不會重送動作…', 'Checking original request without sending another command…');
         }
-
+        const result = await waitForResult({
+            expected: { ...pending, uid, studentId, kind },
+            subscribe: (next, error) => onSnapshot(ref, { includeMetadataChanges: true }, next, error),
+            isCurrent: () => auth.currentUser?.uid === uid && state.user === studentId,
+            onProgress: status => setHardwareNotice(bikeId,
+                status === 'command_sent' ? '已送出動作，等待微動開關與租借紀錄確認…' : '車機正在處理…',
+                status === 'command_sent' ? 'Command sent. Waiting for switches and rental record…' : 'Bike is processing…')
+        });
+        clearPending(kind, uid, ref.id);
+        if (result.type === 'failed') throw new Error(result.reason || 'lock_failed');
+        const message = kind === 'unlock' ? unlockText('解鎖成功，可以開始騎乘。', 'Unlocked. You can start riding.') : unlockText('已確認上鎖，還車成功。', 'Lock confirmed. Bike returned.');
+        setHardwareNotice(bikeId, message);
+        if (kind === 'unlock' && selectedBike === bikeId) closeRentPanel();
+        toast(message, 'success', 6000);
+        // Only the trusted service commits balances, ride history and bike availability.
+    } catch (error) {
+        if (auth.currentUser?.uid === uid && state.user === studentId) {
+            const message = error instanceof AppError ? t(error.key) : hardwareMessage(error.code || error.message);
+            setHardwareNotice(bikeId, message);
+            toast(message, 'warn', 8000);
+        }
     } finally {
         unlockInFlight = false;
+        for (const id of ['rentBtn', 'returnBtn', 'checkHardwareBtn']) $(id).disabled = false;
+        tickBikeScreen();
     }
 }
-
-// 還車位置：在校園內用 GPS；不在校園或無法定位時，用地圖目前顯示的位置
-async function getReturnPosition(ride) {
-    let gps = null;
-    try { gps = await getPosition(); } catch (e) { /* 使用者拒絕或無法定位 */ }
-    if (gps && distanceM(gps, CAMPUS) <= CAMPUS_RADIUS_M) return { pos: gps, outside: false };
-    const center = map ? map.getCenter() : null;
-    const centerPos = center ? [center.lat, center.lng] : null;
-    const fallback = centerPos && distanceM(centerPos, CAMPUS) <= CAMPUS_RADIUS_M
-        ? centerPos
-        : [ride.startLat ?? CAMPUS[0], ride.startLng ?? CAMPUS[1]];
-    return { pos: fallback, outside: !!gps };
+function confirmRent() {
+    if (selectedBike) return runHardwareRequest('unlock', selectedBike, { pin: $('inputEPassword').value.trim() });
 }
-
 async function returnBike() {
+    if (unlockInFlight) return;
     const ride = state.userDoc?.activeRide;
     if (!ride) return;
-    await withBusy($("returnBtn"), async () => {
-        const { pos, outside } = await getReturnPosition(ride);
-        try {
-            const summary = await runTransaction(db, async (tx) => {
-                const uRef = userRef(), bRef = doc(db, "bikes", ride.bikeId);
-                const uSnap = await tx.get(uRef);
-                const bSnap = await tx.get(bRef);
-                const u = uSnap.data() || {};
-                const r = u.activeRide;
-                if (!r) return null;
-                const endAt = Date.now();
-                const seconds = Math.max(1, Math.round((endAt - r.startAt) / 1000));
-                const carbon = Math.round(seconds * CARBON_PER_SEC);
-                const today = todayStr();
-                const daily = (u.lastRideDate === today ? (u.dailyCarbon || 0) : 0) + carbon;
-
-                tx.set(uRef, {
-                    activeRide: null,
-                    totalCarbon: (u.totalCarbon || 0) + carbon,
-                    dailyCarbon: daily,
-                    lastRideDate: today,
-                    rideCount: (u.rideCount || 0) + 1
-                }, { merge: true });
-                if (bSnap.exists()) {
-                    const b = bSnap.data();
-                    tx.update(bRef, { lat: pos[0], lng: pos[1], status: b.status === "rented" ? "active" : b.status, rentedBy: null, updatedAt: endAt });
-                }
-                tx.set(doc(collection(db, "users", state.user, "rides")), {
-                    bikeId: r.bikeId, startAt: r.startAt, endAt, seconds, carbon, fee: RIDE_FEE
-                });
-                return { seconds, carbon };
-            });
-            if (!summary) return;
-            if (map) map.setView(pos, 17);
-            const km = (summary.seconds / 3600 * AVG_SPEED_KMH).toFixed(2);
-            openModal({
-                title: t("ret_title"),
-                html: `<div class="summary-grid">
-                        <div><strong>${fmtDuration(summary.seconds)}</strong><span>${t("ret_duration")}</span></div>
-                        <div><strong>${km} km</strong><span>${t("ret_distance")}</span></div>
-                        <div><strong>${fmtNum(summary.carbon)} g</strong><span>${t("ret_carbon")}</span></div>
-                        <div><strong>$${RIDE_FEE}</strong><span>${t("ret_fee")}</span></div>
-                    </div>
-                    ${outside ? `<p class="hint-danger" style="margin-top:14px">${t("ret_outside")}</p>` : ""}`,
-                actions: [{ label: t("ok") }]
-            });
-        } catch (e) {
-            toast(errMsg(e), "error");
-        }
+    const confirmed = await openModal({
+        title: unlockText('確認停車並上鎖', 'Park and lock'),
+        html: `<p>${unlockText('請先讓模型車輪完全停止，確認鎖舌路徑沒有阻擋，再送出上鎖指令。', 'Stop the model wheel and clear the latch path before sending the lock command.')}</p>`,
+        actions: [{ label: unlockText('取消', 'Cancel'), value: false }, { label: unlockText('已停車，送出上鎖', 'Parked — lock now'), value: true }]
     });
+    if (confirmed && state.userDoc?.activeRide?.bikeId === ride.bikeId && state.userDoc?.activeRide?.rideId === ride.rideId) return runHardwareRequest('return', ride.bikeId, { rideId: ride.rideId });
+}
+function checkPendingHardware() {
+    try {
+        const uid = auth.currentUser?.uid;
+        if (!uid) return;
+        const pending = pendingRequest('unlock', uid) || pendingRequest('return', uid);
+        if (pending) return runHardwareRequest(pending.kind, pending.bikeId, { ...pending, recovery: true });
+    } catch (error) { toast(hardwareMessage(error.message), 'warn'); }
 }
 
 function updateRideUI() {
+    syncDeviceSubscriptions();
+    tickBikeScreen();
     const ride = state.user ? state.userDoc?.activeRide : null;
     const onMap = state.route === "map";
     $("activeRidePanel").hidden = !(ride && onMap);
@@ -1541,7 +1277,7 @@ function tickRide() {
     const sec = (Date.now() - ride.startAt) / 1000;
     const time = fmtDuration(sec);
     $("rideTimer").textContent = time;
-    $("rideCarbon").textContent = "🌱 " + t("ride_carbon_live", { g: fmtNum(sec * CARBON_PER_SEC) });
+    $("rideCarbon").textContent = ""; // No wheel/distance measurement in this hardware demo.
     $("ridePill").textContent = "🚲 " + t("ride_pill", { id: ride.bikeId, time });
 }
 
@@ -2227,7 +1963,7 @@ $("memberSection").addEventListener("click", (e) => {
     if (btn) openAiReport(state.myApps.find(a => a.id === btn.dataset.aiApp)?.ai);
 });
 
-// 每秒更新：騎乘計時、模擬車機螢幕
+// 每秒更新騎乘計時、車機回報新鮮度與請求查詢入口
 setInterval(() => {
     tickRide();
     tickBikeScreen();
@@ -2241,7 +1977,7 @@ Object.assign(window, {
     enterMap, enterMemberPage, enterRepairPage, enterCarbonPage,
     openLinePayMock, redeemPromoCode, changePassword,
     previewPhoto, confirmBikeUpload, submitRepair, previewRepairPhotos,
-    confirmRent, closeRentPanel, returnBike, locateMe, loginToRent
+    confirmRent, closeRentPanel, returnBike, locateMe, loginToRent, checkPendingHardware
 });
 
 // AI 客服 (Botpress) 的泡泡在 Shadow DOM 裡，外部 CSS 改不到，所以用程式注入樣式：

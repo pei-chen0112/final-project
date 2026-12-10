@@ -1258,3 +1258,14 @@ body.bike-panel-open .bpChatContainer { visibility: hidden; }
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
     html { scroll-behavior: auto; }
 }
+
+/* Hardware demo status: values come from the Pi; no browser-generated PIN. */
+.hardware-status { margin: 14px 0; padding: 12px; border: 1px solid currentColor; border-radius: 10px; font-size: 13px; }
+.hardware-status dl { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 12px; margin: 10px 0; }
+.hardware-status dt, .hardware-status dd { margin: 0; }
+.hardware-status dd { text-align: right; }
+.hardware-status small { opacity: .8; }
+.hardware-pending { position: fixed; z-index: 1400; bottom: 14px; left: 50%; transform: translateX(-50%); width: min(92vw, 580px); padding: 12px; border: 1px solid #d9a441; border-radius: 12px; background: #fff7db; color: #382d0e; box-shadow: 0 3px 16px #0003; }
+.hardware-pending[hidden] { display: none; }
+.hardware-pending .btn { margin-top: 8px; }
+.ride-panel { max-height: calc(100dvh - 140px); overflow-y: auto; }

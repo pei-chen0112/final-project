@@ -22,7 +22,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-    <link rel="stylesheet" href="Style.css">
+    <link rel="stylesheet" href="Style.css?v=hardware-20261211">
 </head>
 <body data-view="mainMenuSection">
 
@@ -52,6 +52,10 @@
     </header>
 
     <!-- 騎乘中提示（在其他頁面也看得到） -->
+    <div id="hardwarePending" class="hardware-pending" hidden>
+        <span id="hardwarePendingText" role="status" aria-live="polite"></span>
+        <button type="button" class="btn btn-primary" id="checkHardwareBtn" onclick="checkPendingHardware()">查詢未完成請求</button>
+    </div>
     <a id="ridePill" class="ride-pill" href="#map" hidden></a>
 
     <main id="app">
@@ -277,6 +281,7 @@
                         <figcaption id="bikePhotoCaption"></figcaption>
                     </figure>
 
+                    <section id="bikeHardwareStatus" class="hardware-status" aria-label="車機狀態" hidden></section>
                     <div class="bike-unlock" id="unlockSection">
                         <h4 data-i18n="unlock_title">解鎖車輛</h4>
                         <p class="muted small" data-i18n="unlock_desc">單次騎乘將扣除帳戶餘額 $5</p>
@@ -296,6 +301,7 @@
                         <div class="input-group">
                             <input type="text" id="inputEPassword" inputmode="numeric" maxlength="4" autocomplete="off" data-i18n-ph="pwd_ph2" placeholder="輸入電子密碼">
                         </div>
+                        <p id="lcdUnlockStatus" class="small" role="status" aria-live="polite"></p>
                         <button type="button" class="btn btn-info" id="rentBtn" onclick="confirmRent()" data-i18n="unlock_btn">帳戶餘額付款並解鎖</button>
                     </div>
                     <div class="bike-unlock" id="unlockLogin" hidden>
@@ -308,8 +314,9 @@
                     <h2><span data-i18n="riding_title">🚲 騎乘中：</span><span id="rentedBikeId"></span></h2>
                     <div class="timer" id="rideTimer">00:00</div>
                     <p class="ride-carbon" id="rideCarbon"></p>
-                    <p class="muted small"><span class="live-dot"></span><span data-i18n="gps_monitor">GPS 追蹤監控運行中</span></p>
-                    <button type="button" class="btn btn-danger" id="returnBtn" onclick="returnBike()" data-i18n="return_btn">⏹️ 結束騎乘並 GPS 還車</button>
+                    <section id="rideHardwareStatus" class="hardware-status" aria-label="車機狀態" hidden></section>
+                    <p id="returnStatus" class="small" role="status" aria-live="polite"></p>
+                    <button type="button" class="btn btn-danger" id="returnBtn" onclick="returnBike()" data-i18n="return_btn">⏹️ 停車上鎖並還車</button>
                 </div>
             </div>
         </section>
@@ -487,7 +494,7 @@
     <div id="modalRoot"></div>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script type="module" src="./script.js?v=lcd-20261201"></script>
+    <script type="module" src="./script.js?v=hardware-20261211"></script>
 
     <!-- AI 客服 (Botpress) -->
     <script src="https://cdn.botpress.cloud/webchat/v3.6/inject.js"></script>
