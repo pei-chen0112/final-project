@@ -1142,7 +1142,7 @@ function tickBikeScreen() {
     }
     for (const [id, bikeId] of [['lcdUnlockStatus', selectedBike], ['returnStatus', state.userDoc?.activeRide?.bikeId]]) {
         const node = $(id);
-        if (node) node.textContent = hardwareNotice?.bikeId === bikeId ? unlockText(hardwareNotice.zh, hardwareNotice.en) : unlockText('送出後等待車鎖確認，才會完成租借或還車。', 'Wait for lock confirmation to complete the rental or return.');
+        if (node) node.textContent = (hardwareNotice && hardwareNotice.bikeId === bikeId) ? unlockText(hardwareNotice.zh, hardwareNotice.en) : unlockText('送出後等待車鎖確認，才會完成租借或還車。', 'Wait for lock confirmation to complete the rental or return.');
     }
     const panel = $('hardwarePending');
     if (panel) {
