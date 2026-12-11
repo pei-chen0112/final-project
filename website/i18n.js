@@ -5,7 +5,7 @@
 export const translations = {
     zh: {
         // ---------- 共用 ----------
-        brand: "中大愛心綠色腳踏車",
+        brand: "愛心綠色腳踏車",
         ok: "確定", cancel_btn: "取消", close: "關閉", submit: "送出", dlg_confirm: "請確認", loading: "載入中…",
         back: "❮ 返回",
         err_generic: "發生錯誤：{msg}",
@@ -15,13 +15,13 @@ export const translations = {
 
         // ---------- 導覽 ----------
         nav_donate: "捐車規範", nav_guide: "使用說明", nav_contact: "聯絡我們", nav_faq: "常見問題",
-        menu_home: "首頁", menu_title: "中大愛心綠色腳踏車", menu_map: "地圖尋車", menu_member: "會員專區", menu_repair: "車輛報修", menu_carbon: "減碳貢獻",
+        menu_home: "首頁", menu_title: "愛心綠色腳踏車", menu_map: "地圖尋車", menu_member: "會員專區", menu_repair: "車輛報修", menu_carbon: "減碳貢獻",
         btn_login_nav: "登入", btn_logout_nav: "登出系統", btn_switch_nav: "切換帳號", logout: "登出",
         admin_name: "👨‍🔧 技師",
         theme_toggle: "切換深淺色模式",
 
         // ---------- 首頁 Hero ----------
-        hero_tag: "🌱 復活中央小綠綠計畫",
+        hero_tag: "🌱 綠色腳踏車計畫",
         hero_title: "在松林間，<br>騎回綠色校園",
         hero_desc: "無固定站點、隨借隨還，單次騎乘只要 $5。登入後打開地圖，就能找到離你最近的小綠綠。",
         hero_cta_map: "🚲 立即找車",
@@ -31,7 +31,7 @@ export const translations = {
         stat_carbon_rate: "每公里減碳",
 
         // ---------- 首頁 使用流程 ----------
-        guide_title: "使用中大綠色腳踏車",
+        guide_title: "使用綠色腳踏車",
         guide_step1: "註冊 / 登入", guide_desc1: "使用學號或帳號<br>登入網頁系統",
         guide_step2: "解鎖 / 租借", guide_desc2: "地圖尋找附近車輛<br>輸入密碼解鎖",
         guide_step3: "輕鬆騎乘", guide_desc3: "享受松林間的<br>綠色低碳時光",
